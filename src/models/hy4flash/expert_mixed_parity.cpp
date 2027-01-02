@@ -49,6 +49,7 @@ const Triple kTriples[] = {
 };
 
 int g_fail = 0;
+bool g_bench = false;
 void check(bool ok, const std::string& what) {
     std::printf("  %-104s %s\n", what.c_str(), ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
@@ -268,6 +269,29 @@ void run_gpu_grouped(const bk::NativeExpertLayout& L, float limit, const unsigne
     ck(cudaStreamSynchronize(st), "grouped");
 }
 
+// Count each expert's compressed weights once per call, not measured DRAM traffic.
+template<class Call>
+void bench_call(const char* path, const Triple& tr, int rows, size_t weight_bytes, Call call) {
+    constexpr int warm = 20, repeats = 200;
+    for (int i = 0; i < warm; ++i) call();
+    ck(cudaDeviceSynchronize(), "bench warmup");
+    cudaEvent_t begin, end;
+    ck(cudaEventCreate(&begin), "bench begin");
+    ck(cudaEventCreate(&end), "bench end");
+    ck(cudaEventRecord(begin), "bench record begin");
+    for (int i = 0; i < repeats; ++i) call();
+    ck(cudaEventRecord(end), "bench record end");
+    ck(cudaEventSynchronize(end), "bench wait");
+    float elapsed = 0;
+    ck(cudaEventElapsedTime(&elapsed, begin, end), "bench elapsed");
+    const double us = (double) elapsed * 1000 / repeats;
+    std::printf("BENCH path=%s gate=%d up=%d down=%d experts=%d rows=%d H=%d F=%d calls=%d us=%.6f weight_bytes=%zu weight_GBs=%.6f\n",
+                path, tr.gate, tr.up, tr.down, NE, rows, H, F, repeats, us, weight_bytes,
+                (double) weight_bytes / (us * 1000));
+    ck(cudaEventDestroy(begin), "bench destroy begin");
+    ck(cudaEventDestroy(end), "bench destroy end");
+}
+
 void test_triple(const Triple& tr, int tidx) {
     const bk::NativeExpertLayout LM = bk::native_expert_layout(tr.gate, tr.down, H, F, 0.f, tr.up);
     if (!bk::native_expert_supported(tr.gate, tr.down, H, F, tr.up)) {
@@ -440,6 +464,11 @@ void test_triple(const Triple& tr, int tidx) {
         ck(cudaMemset(gout, 0, (size_t) ne * H * sizeof(float)), "out memset");
         bk::native_expert_load();
         run_gpu_grouped(LM, LIMIT, dptr, dstart, dn, ddst, dtok, ng, ne, (const block_q8_1*) xq, scr, gout, nullptr, 0);
+        if (g_bench && tidx < (int) (sizeof(kTriples) / sizeof(kTriples[0])))
+            bench_call("grouped_decode", tr, ne, (size_t) NE * LM.bytes, [&] {
+                bk::native_expert_grouped_clamped(LM, LIMIT, dptr, dstart, dn, ddst, dtok, ng, ne,
+                                                 (const block_q8_1*) xq, scr, gout, nullptr, 0);
+            });
         std::vector<float> got = down(gout, (size_t) ne * H);
         const size_t fa_t = ((size_t) ne * F * 4 + 255) & ~(size_t) 255;
         std::vector<float> gate_m = down((const float*) scr, (size_t) ne * F);
@@ -633,6 +662,16 @@ void test_triple(const Triple& tr, int tidx) {
         d.dst = mmqout;
         d.ld_dst = H;
         ctx.run(d, nullptr);
+        if (g_bench && tidx < (int) (sizeof(kTriples) / sizeof(kTriples[0])))
+            bench_call("prompt_mmq_chain", tr, Rtot, (size_t) NE * LM.bytes, [&] {
+                mmq::quantize(dx, d_tok, xq1, tr.gate, H, H, Rtot, nullptr);
+                ctx.run(p, nullptr);
+                mmq::quantize(dx, d_tok, xq1, tr.up, H, H, Rtot, nullptr);
+                ctx.run(u, nullptr);
+                mmq::swiglu_clamped_quantize(gu, gu + (size_t) Rtot * F, xq2, tr.down,
+                                             Rtot, F, LIMIT, nullptr, nullptr, true);
+                ctx.run(d, nullptr);
+            });
         ck(cudaStreamSynchronize(nullptr), "mmq full");
         std::vector<float> mo = down(mmqout, (size_t) Rtot * H);
         std::vector<float> full_gate = down(gu, (size_t) Rtot * F);
@@ -804,7 +843,12 @@ void test_triple(const Triple& tr, int tidx) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) g_bench = true;
+    else if (argc != 1) {
+        std::fprintf(stderr, "usage: hy4flash_expert_mixed_parity [--bench]\n");
+        return 2;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // RED/GREEN tracer: admission first, then the actual kernels.
     bool admit = true;

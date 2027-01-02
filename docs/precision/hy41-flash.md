@@ -3,6 +3,8 @@
 How Hy4.1-flash compares with its BF16 reference. Guide: [Hy4.1-flash](../models/hy41-flash.md). Rounding by stage and the
 cache row layouts are shared with [Hy4-flash](hy4-flash.md). The figures use [wikitext KLD](quality.md#wikitext-kld).
 
+Native GGUF dispatch and its paired regression check: [native codecs](hy41-flash-native-gguf.md).
+
 ## Against the BF16 reference
 
 Use the [Hy4.1 BF16 reference](https://huggingface.co/datasets/jabbatheduck/basalt-kld/tree/a9683535040db0329dc217f9b307b1bec4125136)
